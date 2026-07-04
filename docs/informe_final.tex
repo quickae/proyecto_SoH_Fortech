@@ -1,0 +1,296 @@
+\documentclass[11pt]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[spanish]{babel}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{float}
+
+\hypersetup{colorlinks=true, linkcolor=blue, citecolor=blue, urlcolor=blue}
+
+\title{
+    \textbf{Modelo de aprendizaje automático para estimar el State of Health (SoH) \\
+    de baterías de vehículo eléctrico a partir de su curva de descarga} \\
+    \vspace{0.3cm}
+    \large Proyecto 2 -- IE0435 Inteligencia Artificial Aplicada a la Ingeniería Eléctrica
+}
+\author{
+    Luis Enrique Pereira Barrantes \\
+    \small Escuela de Ingeniería Eléctrica, Universidad de Costa Rica
+}
+\date{I Ciclo 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+\noindent
+Este proyecto desarrolla un modelo de aprendizaje automático que estima el
+\textit{State of Health} (SoH) de baterías de vehículo eléctrico a partir de su curva
+de descarga, para apoyar la decisión de reutilización o reciclaje en Fortech Circular.
+El aporte central es un flujo de trabajo de \textit{machine learning} que transforma
+la curva de descarga cruda en un conjunto de diez características físicamente
+interpretables y estima el SoH sin requerir una descarga completa de referencia ni
+cargar la batería al 100\%. El conocimiento del dominio sobre la forma de la curva de
+descarga guió el diseño de las características, entre las que destaca el ancho de la
+etapa transitoria. Validado con \textit{leave-one-out} sobre 22 baterías NMC, el
+modelo reduce el error absoluto medio de 19.8\% (baseline) a 3.75\%. El análisis de
+importancia de características confirma que el modelo se apoya en la forma de las
+etapas de descarga, y el sistema está diseñado para mejorar de forma incremental con
+cada nueva batería.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\section{Introducción y objetivo}
+
+Fortech Circular recibe baterías de vehículo eléctrico retiradas de servicio y debe
+decidir cuáles conservan suficiente salud para una segunda vida y cuáles pasan a
+reciclaje de materiales. Esa decisión depende del \textbf{State of Health} (SoH), la
+fracción de capacidad original que le queda a la batería:
+\begin{equation}
+\text{SoH}(\%) = \frac{\text{Capacidad actual (Ah)}}{\text{Capacidad original (Ah)}} \times 100
+\end{equation}
+
+Medir el SoH de forma directa requiere una descarga completa que puede tardar horas.
+El objetivo de este proyecto es \textbf{entrenar un modelo de aprendizaje automático}
+que estime el SoH a partir de la curva de descarga, aprovechando datos reales de
+Fortech, sin necesidad de una medición completa de referencia ni de cargar la batería
+al 100\% previamente.
+
+El proyecto se enmarca en el curso de inteligencia artificial aplicada, y su columna
+vertebral es el flujo de trabajo de \textit{machine learning}: de la curva cruda a
+características informativas, de las características a un modelo entrenado y validado, y
+de ahí a una herramienta de clasificación útil en operación. El conocimiento físico
+sobre baterías se emplea como insumo para diseñar buenas características, no como el
+fin del trabajo.
+
+\section{Conocimiento del dominio que informa el modelo}
+
+Antes de construir el modelo conviene resumir el conocimiento del dominio que guió el
+diseño de las características. Dos parámetros distintos describen el estado de una
+batería, y el modelo los trata como tales por diseño:
+
+\begin{itemize}
+    \item \textbf{State of Charge (SoC)}: la carga disponible en el momento, de 0\% a
+    100\%, reflejada en el voltaje. Es reversible.
+    \item \textbf{State of Health (SoH)}: la degradación permanente de la capacidad
+    total respecto a la batería nueva. Es lo que se desea estimar.
+\end{itemize}
+
+Las baterías llegan a Fortech con distinto SoC (entre 19\% y 100\% en los datos), sin
+estandarizar. Por ello, las características que se entregan al modelo se diseñan para
+ser robustas al SoC de llegada: describen la \textit{forma} de la descarga, no el
+nivel absoluto de voltaje. La Figura~\ref{fig:soc} ilustra por qué esto importa:
+cuatro baterías del mismo modelo con distinto SoC inicial recorren la misma forma de
+curva desde distinto punto de partida.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{fig1_problema_soc.png}
+\caption{Cuatro baterías Hyundai Kona 64 con distinto SoC inicial: misma forma,
+distinto punto de partida. Las características del modelo se diseñan para capturar la
+forma de la descarga, independiente del SoC de llegada.}
+\label{fig:soc}
+\end{figure}
+
+\subsection{Las tres etapas de la descarga}
+
+Una celda de litio descargada a corriente constante recorre tres etapas: una caída
+inicial rápida (polarización y resistencia interna), una \textbf{meseta} central casi
+lineal donde se entrega la mayor parte de la capacidad, y una descarga profunda o
+\textit{cliff} donde el voltaje se desploma. La extensión de la meseta es
+especialmente informativa: una batería sana la mantiene por mucha capacidad, mientras
+que una degradada llega antes al desplome. Esta observación —el ancho de la meseta
+como indicador de salud— es la base de la característica más importante del modelo, y
+se relaciona con el Análisis de Capacidad Incremental (ICA) usado en la literatura de
+diagnóstico de baterías \cite{ica_review, ica_ev}. La Figura~\ref{fig:etapas} muestra
+las tres etapas sobre una descarga real.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{fig3_tres_etapas.png}
+\caption{Las tres etapas de la curva de descarga. El ancho de la etapa transitoria
+(verde) es la característica más informativa del modelo.}
+\label{fig:etapas}
+\end{figure}
+
+\section{Metodología de aprendizaje automático}
+
+\subsection{Ingeniería de características}
+
+El paso central del flujo de \textit{machine learning} es transformar cada curva de
+descarga cruda —una serie de tiempo de cientos de puntos— en un vector de
+características informativas. Se descartan los primeros 5 minutos de cada prueba
+(transitorio de polarización) y se extraen diez características:
+
+\begin{itemize}
+    \item Ancho de la meseta (relativo al de una curva ideal de referencia del modelo).
+    \item Pendiente de la meseta y pendiente del \textit{cliff}.
+    \item Caída óhmica inicial (indicador de resistencia interna).
+    \item Voltajes de inicio y fin de la meseta.
+    \item Duraciones relativas de las tres etapas.
+    \item Corriente promedio de descarga.
+\end{itemize}
+
+La detección de las etapas se realiza de forma automática, identificando la meseta
+como el segmento contiguo más largo de pendiente mínima y estable. La curva ideal de
+referencia, usada para normalizar el ancho de meseta, se construye con la forma
+típica publicada de una celda NMC nueva \cite{batterydesign, zhang2016}, escalada a
+la capacidad nominal de cada modelo.
+
+\subsection{Origen de los datos}
+
+Las curvas de descarga se obtuvieron con el equipo industrial \textbf{Fuguang IDCE},
+disponible en Fortech Circular, que descarga las baterías a corriente constante
+(aprox. 30\,A) y registra voltaje, corriente y capacidad acumulada cada 6 segundos
+hasta el corte de la prueba. El software Fuguang CT exporta cada prueba individual
+como un reporte Excel (\texttt{.xls}) con los metadatos de la batería (modelo, número
+de celdas en serie, capacidad nominal, corriente de prueba) y la serie de tiempo
+completa de la descarga, de la cual se extrae la curva usada por el modelo.
+
+\subsection{Modelos y validación}
+
+Dado el tamaño reducido del conjunto (22 baterías NMC), se emplea validación cruzada
+\textit{leave-one-out}: se entrena con todas las baterías menos una y se predice esa,
+repitiendo para cada muestra. Es la metodología adecuada con pocos datos, pues
+aprovecha toda la información y ofrece una estimación realista del error. La elección
+de modelos también responde al tamaño de los datos: en lugar de arquitecturas
+complejas que se sobreajustarían, se emplean una regresión regularizada (Ridge) y un
+ensamble de árboles (Random Forest), comparados contra un baseline ingenuo y contra
+el estimador físico de una sola característica.
+
+\section{Resultados}
+
+La Tabla~\ref{tab:benchmark} y la Figura~\ref{fig:benchmark} resumen el desempeño.
+
+\begin{table}[H]
+\centering
+\caption{Comparación de modelos con validación leave-one-out (22 baterías NMC)}
+\label{tab:benchmark}
+\begin{tabular}{lc}
+\toprule
+Modelo & MAE (\%) \\
+\midrule
+Baseline ingenuo (predecir el promedio) & 19.82 \\
+Estimador físico: ancho de meseta (1 característica) & 5.01 \\
+Ridge (10 características) & 3.81 \\
+Random Forest (10 características) & \textbf{3.75} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{fig5_benchmark_ml.png}
+\caption{Error de cada modelo (leave-one-out). El modelo de ML multivariable alcanza
+el menor error.}
+\label{fig:benchmark}
+\end{figure}
+
+El modelo de aprendizaje automático (Random Forest, MAE 3.75\%) supera tanto al
+baseline como al estimador físico de una sola característica. La
+Figura~\ref{fig:predvsreal} muestra que las predicciones se agrupan cerca de la
+diagonal de predicción perfecta.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.58\textwidth]{fig6_pred_vs_real.png}
+\caption{SoH predicho contra real (Random Forest, leave-one-out).}
+\label{fig:predvsreal}
+\end{figure}
+
+\subsection{Interpretabilidad: qué aprendió el modelo}
+
+Un aspecto valioso del modelo es su interpretabilidad. Al examinar la importancia de
+las características (Figura~\ref{fig:importancia}), las tres dominantes son todas
+medidas de la forma de las etapas de descarga: la fracción de \textit{cliff}, la
+fracción de etapa inicial y el ancho de meseta. El modelo, de forma autónoma, asigna
+el mayor peso a las características que capturan cuánto de la curva corresponde a
+meseta sana frente a desplome, coincidiendo con el conocimiento del dominio que guió
+su diseño. Esto da confianza en que el modelo aprende una relación física real y no
+un artefacto de los datos.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{fig7_importancia.png}
+\caption{Importancia de las características (Random Forest). Las medidas de la forma
+de las etapas dominan.}
+\label{fig:importancia}
+\end{figure}
+
+\subsection{Manejo de casos de baja confianza}
+
+El sistema incorpora un mecanismo de alertas: cuando una batería llegó con muy poca
+carga y su curva no contiene una etapa transitoria suficientemente extensa, o cuando
+la curva es errática, el sistema no fuerza una estimación, sino que la marca como no
+confiable y explica el motivo. En operación, es preferible informar que un caso no
+puede evaluarse con los datos disponibles antes que entregar un valor incorrecto.
+
+\section{Un modelo que mejora con el tiempo}
+
+El sistema está diseñado para mejorar de forma incremental, de manera análoga a un
+robot de limpieza que perfecciona el mapa de la casa con el uso. La curva ideal de
+referencia y el modelo se refinan a medida que ingresan nuevas baterías: más muestras
+de alto SoH mejoran la referencia de cada modelo, y cada química nueva puede
+incorporarse entrenando sobre su propio subconjunto, sin cambios estructurales. El
+modelo no es un artefacto entrenado una sola vez, sino una herramienta que gana
+precisión con la operación diaria de Fortech.
+
+\section{Conclusiones y trabajo futuro}
+
+Se desarrolló un modelo de aprendizaje automático que estima el SoH de baterías de
+vehículo eléctrico a partir de su curva de descarga, con un error absoluto medio de
+3.75\% en validación leave-one-out sobre baterías NMC, sin requerir descarga completa
+de referencia ni carga previa al 100\%. El flujo de trabajo —ingeniería de
+características informadas por el dominio, validación adecuada al tamaño de los datos,
+y comparación honesta contra baselines— constituye el aporte central del proyecto. El
+modelo es interpretable y su importancia de características confirma que aprende una
+relación física real.
+
+Líneas de trabajo futuro:
+\begin{itemize}
+    \item Ampliar el conjunto de datos de química LFP y otras para entrenar modelos
+    equivalentes; el flujo ya soporta múltiples químicas sin cambios estructurales.
+    \item Incorporar más baterías NMC para reducir la varianza de la estimación y
+    permitir modelos de mayor capacidad sin riesgo de sobreajuste.
+    \item Integrar el modelo al flujo de trabajo de Fortech, generando la
+    clasificación automáticamente a partir de cada archivo de prueba.
+    \item Explorar modelos de series de tiempo pre-entrenados como extractores de
+    características una vez que el volumen de datos lo justifique.
+\end{itemize}
+
+\begin{thebibliography}{9}
+
+\bibitem{ieee1188}
+IEEE Std 1188-2005, \textit{IEEE Recommended Practice for Maintenance, Testing, and
+Replacement of Valve-Regulated Lead-Acid (VRLA) Batteries for Stationary
+Applications}, IEEE, 2005.
+
+\bibitem{zhang2016}
+C. Zhang et al., ``A Generalized SOC-OCV Model for Lithium-Ion Batteries and the SOC
+Estimation for LNMCO Battery,'' \textit{Energies}, vol. 9, no. 11, p. 900, 2016.
+
+\bibitem{batterydesign}
+Battery Design, ``Open Circuit Voltage,'' disponible en:
+\url{https://www.batterydesign.net/electrical/open-circuit-voltage/}, consultado en 2026.
+
+\bibitem{ica_review}
+A. Hamed et al., ``An Incremental Capacity Analysis-based State-of-health Estimation
+Model for Lithium-ion Batteries in High-power Applications,'' \textit{Batteries \&
+Supercaps}, 2023.
+
+\bibitem{ica_ev}
+``Electric vehicle battery state of health estimation using Incremental Capacity
+Analysis,'' \textit{Journal of Energy Storage}, Elsevier, 2023.
+
+\end{thebibliography}
+
+\end{document}
